@@ -1,0 +1,21 @@
+node_modules/
+dist/
+data/
+release/
+coverage/
+.env
+.env.*
+*.sqlite*
+*.db
+*.jsonl
+*.log
+*.zip
+.DS_Store
+.claude/
+.vscode/
+
+# Private notes and pictures stay out of this repository.
+*HANDOFF*
+*WORK_LOG*
+/private/
+/screenshots/

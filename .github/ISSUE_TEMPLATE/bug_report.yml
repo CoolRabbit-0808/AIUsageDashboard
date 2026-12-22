@@ -1,0 +1,32 @@
+name: 问题反馈 / Bug report
+description: 数字不对、打不开或其他问题
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **请不要附上原始日志、`data` 文件夹、数据库或密钥，它们包含你的私人记录。** 截图前请遮住不想公开的数字。
+        **Please don't attach raw logs, the `data` folder, the database or any keys.**
+  - type: textarea
+    id: problem
+    attributes:
+      label: 发生了什么 / What happened
+      description: 做了什么、看到了什么、本来应该怎样。
+    validations:
+      required: true
+  - type: input
+    id: agent
+    attributes:
+      label: 相关的 Agent / Agent
+      placeholder: Claude Code
+  - type: input
+    id: environment
+    attributes:
+      label: Windows 版本和下载日期 / Windows version and download date
+      placeholder: Windows 11，2026-12-22 下载
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: 来源「详情」里复制的摘要 / Copied source details
+      description: 点来源旁的「详情」→「复制脱敏摘要」。
