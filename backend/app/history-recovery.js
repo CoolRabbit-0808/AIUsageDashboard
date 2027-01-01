@@ -37,8 +37,7 @@ function assertGroups(grouped, rows, key, label) {
   }
 }
 
-function recoverClaude(previous, current, missing, possibleCopies, timezone) {
-  // Claude exposes the last event but does not provide trustworthy session/day membership.
+function recoverClosedDays(previous, current, missing, possibleCopies, timezone) {
   // Keep the complete older side of the boundary and only advance days beyond it.
   const lastEvents = missing.map(row => Date.parse(row.lastActivity));
   if (possibleCopies.length || !lastEvents.every(Number.isFinite)) return null;
@@ -59,6 +58,89 @@ function recoverClaude(previous, current, missing, possibleCopies, timezone) {
     models: [...previousModels, ...current.models.filter(row => !older(row))],
     dates,
   };
+}
+
+export const CODEX_ROLLOUT_ID = /^(\d{4}\/\d{2}\/\d{2}\/)?(rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-[\da-fA-F]{8}(?:-[\da-fA-F]{4}){3}-[\da-fA-F]{12})$/;
+
+// The UUIDv7 millisecond timestamp (RFC 9562 §5.7) is an independent check on
+// the filename date. The filename alone carries no timezone or event history.
+function rolloutDay(row, timezone) {
+  const match = CODEX_ROLLOUT_ID.exec(row.id);
+  if (!match) return null;
+  const [, directory, name] = match;
+  const uuid = name.slice(-36), date = name.slice(8, 18);
+  if (uuid[14] !== '7' || !/[89ab]/i.test(uuid[19]) || (directory && directory.slice(0, 10).replaceAll('/', '-') !== date)) return null;
+  const created = Number.parseInt(uuid.slice(0, 13).replace('-', ''), 16);
+  if (!(created <= Date.parse(row.lastActivity)) || dateIn(timezone, new Date(created)) !== date) return null;
+  return date;
+}
+
+function singleCodexBucket(row, timezone) {
+  if (row.models.length !== 1) return null;
+  const date = rolloutDay(row, timezone);
+  if (!date || date !== dateIn(timezone, new Date(row.lastActivity))) return null;
+  return { ...row, date, model: row.models[0] };
+}
+
+function recoverCodex(previous, current, missing, newSessions, timezone) {
+  if (!missing.length || !current.sessions.length) return null;
+  // Archive moves already have the saved ID. Identical copies (even if
+  // repriced) and plausible replacements that grew are not safe to add.
+  const parts = [];
+  for (const old of missing) {
+    if (!CODEX_ROLLOUT_ID.test(old.id) || !Number.isFinite(Date.parse(old.lastActivity))) return null;
+    const end = dateIn(timezone, new Date(old.lastActivity));
+    for (const row of newSessions) {
+      if (tokens.every(key => row[key] === old[key])) return null;
+      if (!keepsTokens(old, row) || !old.models.some(model => row.models.includes(model))) continue;
+      const start = rolloutDay(row, timezone);
+      if (!start || start <= end) return null;
+    }
+    const part = singleCodexBucket(old, timezone);
+    if (part) parts.push(part);
+  }
+  // Without a unique day and model, keep the old prefix only if the entire
+  // difference reconciles to the missing sessions. Never guess a split.
+  if (parts.length !== missing.length) return recoverClosedDays(previous, current, missing, [], timezone);
+
+  const byModel = groupedMetrics(parts, modelKey);
+  const prior = index(previous.models, modelKey);
+  const reported = index(current.models, modelKey);
+  // A newer file can replay old events. Require independent evidence for *all*
+  // growth in each affected bucket. A later or multi-day ID cannot establish it.
+  const saved = index(previous.sessions, idOf);
+  const changes = new Map([...byModel.keys()].map(key => [key, { before: [], after: [] }]));
+  for (const row of current.sessions) {
+    const old = saved.get(row.id);
+    if (old && tokens.every(key => old[key] === row[key]) && old.totalCost === row.totalCost) continue;
+    const part = singleCodexBucket(row, timezone);
+    if (!part) continue;
+    const key = modelKey(part), change = changes.get(key);
+    if (!change) continue;
+    if (old) {
+      const before = singleCodexBucket(old, timezone);
+      if (!before || modelKey(before) !== key) return null;
+      change.before.push(old);
+    }
+    change.after.push(row);
+  }
+  for (const [key, values] of byModel) {
+    const bucket = prior.get(key);
+    if (!keepsTokens(values, bucket) || values.totalCost > bucket.totalCost + 1e-6) return null;
+    const live = reported.get(key), { before, after } = changes.get(key);
+    assertEqual(sum([bucket, ...after]), sum([values, ...(live ? [live] : []), ...before]), 'Codex gap growth');
+  }
+  const daily = addRetainedUsage(previous.daily, current.daily, groupedMetrics(parts, dateOf), dateOf);
+  const models = addRetainedUsage(previous.models, current.models, byModel, modelKey);
+  const grouped = Map.groupBy(parts, modelKey);
+  for (const row of models) {
+    const key = modelKey(row);
+    if (!grouped.has(key) || !reported.has(key)) continue;
+    // Reasoning is metadata already included in output, never an extra token field.
+    const counts = [reported.get(key), ...grouped.get(key)].map(r => r.reasoningOutputTokens);
+    row.reasoningOutputTokens = counts.every(Number.isSafeInteger) ? counts.reduce((a, b) => a + b, 0) : null;
+  }
+  return { daily, models, dates: new Set(parts.map(dateOf)) };
 }
 
 // A later report can put an entire growing Hermes session under a different
@@ -349,9 +431,10 @@ export function recoverIncompleteHistory(previous, current, timezone) {
       assertEqual(sum(snapshot.sessions), sum(snapshot.daily), 'History reconciliation');
       assertGroups(groupedMetrics(snapshot.models, dateOf), snapshot.daily, dateOf, 'History model reconciliation');
     }
-    const recovered = current.agent === 'hermes'
-      ? recoverHermes(previous, current, missing, reportedSessions, newSessions, possibleCopies)
-      : recoverClaude(previous, current, missing, possibleCopies, timezone);
+    let recovered;
+    if (current.agent === 'codex') recovered = recoverCodex(previous, current, missing, newSessions, timezone);
+    else if (current.agent === 'hermes') recovered = recoverHermes(previous, current, missing, reportedSessions, newSessions, possibleCopies);
+    else if (current.agent === 'claude') recovered = recoverClosedDays(previous, current, missing, possibleCopies, timezone);
     if (!recovered || !covers(previous.daily, recovered.daily, dateOf) || !covers(previous.models, recovered.models, modelKey)) return null;
     const sessions = recovered.sessions ?? availableSessions;
     assertEqual(sum(sessions), sum(recovered.daily), 'Recovered session/day reconciliation');
@@ -363,6 +446,9 @@ export function recoverIncompleteHistory(previous, current, timezone) {
     }
     return { daily: recovered.daily, models: recovered.models, sessions,
       historyGaps: { days: [...recovered.dates].sort(), sessions: missing.length,
+        // All missing Codex sessions were retained exactly once. Do not infer this
+        // from daily differences: new usage can hide a loss on the same day.
+        ...(current.agent === 'codex' && { retainedTokens: sum(missing).totalTokens }),
         ...(sessionHold && { sessionHold }), ...(recovered.modelChanges && { modelChanges: recovered.modelChanges }) } };
   } catch {
     return null;

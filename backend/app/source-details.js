@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { agentInfo, COLLECTOR, NEWER_CCUSAGE_VERSION, sortAgents } from './agents.js';
 import { CCUSAGE_VERSION } from './ccusage_client.js';
-import { validDate } from './metrics.js';
+import { sum, validDate } from './metrics.js';
 
 export const detailAgents = health => health.sources.length ? sortAgents(health.sources.map(source => source.agent)) : [COLLECTOR];
 
@@ -129,27 +129,52 @@ export function confirmSourceSummary(health, agent, summaryId, now) {
 }
 
 const retryableReasons = new Set(['timeout', 'reported', 'reconcile']);
+const codexBlocked = row => row.agent === 'codex' && row.status === 'error' && ['decreased', 'absent'].includes(row.reasonCode);
+const codexGaps = health => health.sources.find(row => row.agent === 'codex')?.historyGaps;
+const codexTotal = store => sum(store.saved('daily_agents', 'codex')).totalTokens;
+
+// Compare the committed lifetime totals across the whole job, including its retry.
+// A failed attempt can still carry an old gap in source_state. Never report that
+// as a repair performed by this check or include usage in the clipboard summary.
+function codexHistory(store, row, health, baseline, hadGap) {
+  if (codexBlocked(row)) return { outcome: 'protected' };
+  if (row.status !== 'ok' && row.status !== 'partial') return;
+  const addedTokens = codexTotal(store) - baseline;
+  if (!Number.isSafeInteger(addedTokens) || addedTokens < 0) return;
+  if (row.status === 'ok') return { outcome: hadGap ? 'restored' : 'verified', addedTokens };
+  const kept = codexGaps(health)?.retainedTokens;
+  if (Number.isSafeInteger(kept) && kept >= 0) return { outcome: 'retained', retainedTokens: kept, addedTokens };
+}
 
 export async function checkSources(store, refresh, progress = () => {}) {
+  let initial, baseline;
   try {
     if (store.db.prepare('PRAGMA quick_check(1)').get()?.quick_check !== 'ok') return { status: 'database-error' };
+    initial = store.health();
+    baseline = codexTotal(store);
   } catch {
     return { status: 'database-error' };
   }
   const details = health => detailAgents(health).map(agent => sourceDetail({ ...health, collecting: false }, agent));
-  const before = details(store.health());
-  progress('collecting');
+  const before = details(initial);
+  progress(codexGaps(initial) || before.some(codexBlocked) ? 'checking-history' : 'collecting');
+  // Both windows use the normal full, guarded import. Re-read an unresolved
+  // Codex loss once in case a rollout was moving. Never accept a decrease.
   let health = await refresh();
   const first = details(health);
-  const retried = first.some(source => retryableReasons.has(source.reasonCode));
+  const hadGap = Boolean(codexGaps(initial) || codexGaps(health));
+  const retryHistory = first.some(codexBlocked);
+  const retried = retryHistory || first.some(source => retryableReasons.has(source.reasonCode));
   if (retried) {
-    progress('retrying');
+    progress(retryHistory ? 'retrying-history' : 'retrying');
     health = await refresh();
   }
-  const sources = details(health).map(({ agent, status, label, reason, reasonCode, lastSuccess }) => ({
-    agent, status, label, reason, reasonCode, lastSuccess,
-    recovered: ['ok', 'partial'].includes(status) && [...before, ...first].some(source => [agent, COLLECTOR].includes(source.agent)
-      && (['error', 'stale'].includes(source.status) || (status === 'ok' && source.status === 'partial'))),
-  }));
+  const sources = details(health).map(row => {
+    const { agent, status, label, reason, reasonCode, lastSuccess } = row;
+    const history = agent === 'codex' && codexHistory(store, row, health, baseline, hadGap);
+    const recovered = ['ok', 'partial'].includes(status) && [...before, ...first].some(source => [agent, COLLECTOR].includes(source.agent)
+      && (['error', 'stale'].includes(source.status) || (status === 'ok' && source.status === 'partial')));
+    return { agent, status, label, reason, reasonCode, lastSuccess, recovered, ...(history && { history }) };
+  });
   return { status: 'complete', checkedAt: new Date().toISOString(), retried, sources };
 }

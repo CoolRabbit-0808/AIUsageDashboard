@@ -30,7 +30,7 @@ The source status section uses each agent's saved success timestamp and shows it
 
 The `自检与修复` button in both windows checks the local usage database and starts a validated collection. It reports each source and retries eligible failures once at the self-check level. The existing collector continues to validate the pinned executable version, usage reconciliation and historical decreases. A failed SQLite check stops the button's collection and leaves the database available for recovery.
 
-For reconcilable omissions in Claude and Hermes, both self-check and ordinary collection retain saved historical records and import verified usage. The floating panel reports `已同步 · 历史待核对` with the local date and session summary while the source remains incomplete.
+For reconcilable omissions in Claude, Codex and Hermes, both self-check and ordinary collection retain saved historical records and import verified usage. The floating panel reports `已同步 · 历史待核对` with the local date and session summary while the source remains incomplete.
 
 The minus button, the monitor's minimize menu action and Esc outside inputs and dialogs minimize to the Windows taskbar by default. The optional 减号和 Esc 收至托盘 preference hides this monitor in the tray instead. System-level minimize shortcuts and the full dashboard retain native Windows behavior. The user can restore the monitor from the tray or by launching again. A separate tray command centres it on the pointer display.
 

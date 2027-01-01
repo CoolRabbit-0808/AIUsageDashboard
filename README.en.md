@@ -38,7 +38,7 @@ Get-FileHash .\AIUsageDashboard.zip
 The app is not code-signed, so Windows does not recognize its publisher.
 
 - If you see "Windows protected your PC", make sure the file came from this repository's release page, then choose **More info** → **Run anyway**.
-- Windows 11 with Smart App Control turned on may block it outright, and there is [no way to allow a single app](https://support.microsoft.com/windows/smart-app-control-faq-285ea03d-fa88-4d56-882e-6698afdb7003). Please don't turn that protection off for this app. You can [run it from source](#run-from-source) instead.
+- Windows 11 with Smart App Control turned on may block it outright, and there is [no way to allow a single app](https://support.microsoft.com/windows/smart-app-control-faq-285ea03d-fa88-4d56-882e-6698afdb7003). Please don't turn that protection off for this app. Running from source uses unsigned programs too and will probably be blocked as well, so the app may not work on such a PC for now.
 
 ### Updating
 
@@ -67,7 +67,7 @@ Default folders and the environment variables that change them are in the [table
 - **Raw total** (原始总量) includes cache reads and cache writes. **Fresh** (新鲜) is input plus output only. Cache is usually the larger part.
 - **Reference cost** (参考费用) is an estimate at API prices, or the amount the agent recorded. It is **not your subscription bill** and says nothing about remaining quota. Usage without a known price shows as 未知 (unknown), not free.
 - Sessions you deleted or that were cleaned up still count, so totals can be higher than the tool's own.
-- If you delete Codex session files, the dashboard keeps the old numbers, marks Codex as 采集异常 (collection error) and **stops counting new Codex usage**. This is a current limitation, so please keep those files. Archiving sessions is fine. If they are already gone, extract the app to a new folder to start over, and keep the old folder to look at earlier history.
+- **Please keep your Codex session files.** When an old one goes missing, the dashboard keeps its saved usage and goes on counting, as long as the gap can be verified. If it cannot, Codex stays marked as 采集异常 (collection error) and **new Codex usage is not counted**. In that case, you can extract the app to a new folder to start over, and keep the old folder to look at earlier history. The new folder only sees logs that still exist, so history that other agents have already cleaned up will not carry over either. Archiving sessions is fine. The same mark can appear for one round while Codex is running, and usually clears on the next.
 - Qwen Code numbers are too high because the current collector counts cache reads twice. The app says so next to them.
 - Days follow your computer's time zone.
 

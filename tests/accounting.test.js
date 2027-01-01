@@ -111,7 +111,9 @@ test('Codex archive identity never bypasses decrease or unambiguous matching che
     }
 
     const duplicateName = { ...dated, id: `2026/09/21/${rollout}` };
-    store.importSource({ ...codex, sessions: [dated, duplicateName] });
+    assert.throws(() => store.importSource({ ...codex, sessions: [dated, duplicateName] }), /Ambiguous rollout/);
+    // Seed the ambiguous state an older database might already have saved.
+    store.importSource({ ...codex, sessions: [dated, duplicateName] }, { acceptDecreases: true });
     assert.throws(() => store.importSource({ ...codex, sessions: [archived] }), /Source sessions decreased or disappeared/);
     assert.equal(store.dashboard({}).sessions.length, 2);
 

@@ -9,6 +9,12 @@
 .check-dialog p { color:#bdcddb; margin:4px 0; font-size:12px; white-space:normal }
 .check-dialog ul { padding:0; list-style:none; margin:15px 0 }
 .check-dialog li { padding:10px 0; border-top:1px solid #2b3a4c }
+.check-dialog li>div { flex-wrap:wrap; row-gap:2px }
+.history-amounts { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin:9px 0 6px; padding:10px 12px; border-radius:10px; background:#a8d4ff0d }
+.history-amounts dt,.history-amounts span { font-size:11px; color:#aec1d5; font-weight:400 }
+.history-amounts dd { color:#bddfff; margin:1px 0 0; font-size:16px; font-weight:600; overflow-wrap:anywhere }
+.history-amounts div:last-child dd { color:#80e4c7 }
+@media (max-width:380px) { .history-amounts { grid-template-columns:1fr; gap:5px } }
 .check-dialog small { font-size:11px; color:#94a9bd }
 .check-dialog strong { font-size:13px; color:#ffc989 }
 .check-dialog .ok,.check-working strong { color:#76e2c2 }

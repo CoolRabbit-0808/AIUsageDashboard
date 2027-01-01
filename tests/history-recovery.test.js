@@ -34,6 +34,171 @@ function snapshot(agent, records) {
   };
 }
 
+// Synthetic UUIDv7 rollouts, generated near the beginning of the Sydney day (the previous UTC day).
+function rollout(day, n) {
+  const ms = Date.parse(day + 'T00:05:00+11:00') + n * 1000;
+  const hex = ms.toString(16).padStart(12, '0');
+  return day.replaceAll('-', '/') + '/rollout-' + day + 'T00-05-0' + n + '-' + hex.slice(0, 8) + '-' + hex.slice(8) + '-7000-8000-000000000000';
+}
+const lost = rollout(gapDay, 1), active = rollout(gapDay, 2), later = rollout(freshDay, 3);
+function codex(records) {
+  const result = snapshot('codex', records);
+  for (const session of result.sessions) {
+    const day = records.filter(r => r[0] === session.id).map(r => r[1]).sort().at(-1);
+    session.lastActivity = day + 'T01:00:00Z';
+  }
+  return result;
+}
+
+test('Codex keeps the missing single-day rollout alongside same-day growth and an archive move, then releases it once', () => {
+  const store = new Store(':memory:');
+  try {
+    const archived = active.split('/').at(-1);
+    const before = codex([[lost, gapDay, 12, 'synthetic', true], [active, gapDay, 27]]);
+    const report = codex([[archived, gapDay, 31], [later, freshDay, 40]]);
+    const original = structuredClone(report);
+    store.importSource(before);
+    assert.throws(() => store.importSource(report), /decreased/);
+    for (let i = 0; i < 2; i++) {
+      assert.deepEqual(store.importSource(report, options), { days: [gapDay], sessions: 1, retainedTokens: 12 });
+      const view = store.dashboard({ agent: 'codex' });
+      assert.equal(view.summary.totalTokens, 83);
+      assert.deepEqual(view.daily.map(r => r.totalTokens), [43, 40]);
+      assert.equal(view.daily[0].pricingUncertain, true);
+      assert.equal(view.daily[0].totalCost, 0.31);
+      assert.deepEqual(view.sessions.map(s => s.id).sort(), [active, lost, later].sort());
+      assert.equal(store.hasOwnHistory(), true);
+      assert.equal(sourceDetail(store.health(), 'codex').status, 'partial');
+      assert.deepEqual(report, original);
+    }
+    const returned = codex([[lost.split('/').at(-1), gapDay, 12, 'synthetic', true], [archived, gapDay, 31], [later, freshDay, 42]]);
+    const doubled = codex([[lost, gapDay, 12], [lost.split('/').at(-1), gapDay, 12], [active, gapDay, 31], [later, freshDay, 42]]);
+    const relabeled = codex([[lost, gapDay, 12, 'other'], [active, gapDay, 31], [later, freshDay, 42]]);
+    assert.throws(() => store.importSource(doubled, options), /Ambiguous rollout/);
+    assert.throws(() => store.importSource(relabeled, options), /Model details changed/);
+    assert.equal(store.dashboard({}).summary.totalTokens, 83);
+    assert.equal(store.sources()[0].status, 'partial');
+    assert.equal(store.importSource(returned, options), undefined);
+    assert.equal(store.dashboard({}).summary.totalTokens, 85);
+    assert.equal(store.sources()[0].status, 'ok');
+    assert.equal(store.hasOwnHistory(), false);
+  } finally { store.close(); }
+});
+
+test('Codex retains an exact closed history across days and models, even when a whole day disappears', () => {
+  const store = new Store(':memory:');
+  try {
+    const multi = rollout(oldDay, 1);
+    store.importSource(codex([[multi, oldDay, 7, 'a'], [multi, gapDay, 4, 'b'], [active, gapDay, 8]]));
+    const next = codex([[active, gapDay, 8], [later, freshDay, 19]]);
+    assert.deepEqual(store.importSource(next, options), { days: [oldDay, gapDay], sessions: 1, retainedTokens: 11 });
+    store.importSource(next, options);
+    assert.equal(store.dashboard({}).summary.totalTokens, 38);
+  } finally { store.close(); }
+});
+
+test('self-check rechecks a transient Codex decrease once and never accepts an unsafe replacement', async () => {
+  const store = new Store(':memory:');
+  try {
+    const base = codex([[lost, gapDay, 12], [active, gapDay, 27]]);
+    const unsafe = codex([[active, gapDay, 25], [later, freshDay, 42]]);
+    const good = codex([[active, gapDay, 30], [later, freshDay, 42]]);
+    store.importSource(base);
+    const scan = report => {
+      try { store.importSource(report, options); }
+      catch (error) { store.sourceStatus('codex', 'error', error.message); }
+      return store.health();
+    };
+    const phases = [];
+    let scans = 0;
+    const repaired = await checkSources(store, () => scan(++scans === 1 ? unsafe : good), phase => phases.push(phase));
+    assert.equal(scans, 2);
+    assert.equal(phases.at(-1), 'retrying-history');
+    assert.equal(repaired.retried, true);
+    assert.deepEqual(repaired.sources[0].history, { outcome: 'retained', retainedTokens: 12, addedTokens: 45 });
+    const previous = store.dashboard({}).summary;
+    const blocked = await checkSources(store, () => { scans++; return scan(unsafe); });
+    assert.equal(scans, 4);
+    assert.equal(blocked.sources[0].status, 'error');
+    assert.equal(blocked.sources[0].recovered, false);
+    assert.deepEqual(blocked.sources[0].history, { outcome: 'protected' });
+    assert.deepEqual(store.dashboard({}).summary, previous);
+    assert.equal(store.sources()[0].historyGaps.retainedTokens, 12);
+    assert.doesNotMatch(JSON.stringify(blocked), /rollout-|retainedTokens|addedTokens/);
+  } finally { store.close(); }
+});
+
+test('a retry for a different source counts Codex growth over the job and retention on the final scan', async () => {
+  const store = new Store(':memory:');
+  try {
+    store.importSource(codex([[active, gapDay, 27]]));
+    let scans = 0;
+    const check = await checkSources(store, () => {
+      if (++scans === 1) {
+        store.importSource(codex([[active, gapDay, 27], [lost, gapDay, 12]]), options);
+        store.sourceStatus('claude', 'error', 'ccusage command timed out');
+      } else {
+        store.importSource(codex([[active, gapDay, 27]]), options);
+        store.sourceStatus('claude', 'ok', 'Validated ccusage snapshot', new Date().toISOString());
+      }
+      return store.health();
+    });
+    assert.equal(scans, 2);
+    assert.equal(check.retried, true);
+    assert.deepEqual(check.sources.find(row => row.agent === 'codex').history,
+      { outcome: 'retained', retainedTokens: 12, addedTokens: 12 });
+    assert.equal(check.sources.find(row => row.agent === 'claude').history, undefined);
+    assert.equal(store.dashboard({ agent: 'codex' }).summary.totalTokens, 39);
+  } finally { store.close(); }
+});
+
+test('self-check on an old Codex gap reports only changes since this check and sanitizes the clipboard summary', async () => {
+  const store = new Store(':memory:');
+  try {
+    const first = codex([[lost, gapDay, 12], [active, gapDay, 27]]);
+    store.importSource(first);
+    store.sourceStatus('codex', 'partial', 'old', new Date().toISOString(), null, { days: [gapDay], sessions: 1 });
+    const report = await checkSources(store, () => {
+      store.importSource(codex([[active, gapDay, 28], [later, freshDay, 40]]), options);
+      return store.health();
+    });
+    assert.equal(report.retried, false);
+    assert.deepEqual(report.sources[0].history, { outcome: 'retained', retainedTokens: 12, addedTokens: 41 });
+    const detail = sourceDetail(store.health(), 'codex');
+    assert.match(detail.reason, /2026-11-15/);
+    assert.doesNotMatch(detail.summary, /rollout-|2026-11-15|Token|retainedTokens|addedTokens/);
+  } finally { store.close(); }
+});
+
+test('Codex rejects ambiguous replacements, unsupported splits, partial reports and smaller surviving sessions atomically', () => {
+  const store = new Store(':memory:');
+  try {
+    const before = codex([[lost, gapDay, 12], [active, gapDay, 27]]);
+    store.importSource(before);
+    const candidate = [[active, gapDay, 31], [later, freshDay, 40]];
+    const malformed = codex(candidate);
+    malformed.models[0].totalCost += 1;
+    for (const report of [
+      codex([]), malformed, codex([[active, gapDay, 26], [later, freshDay, 40]]),
+      codex([...candidate, [rollout(freshDay, 4), freshDay, 12, 'other']]),
+      codex([...candidate, [rollout(gapDay, 5), gapDay, 18]]),
+      codex([...candidate, [lost.replace('00-05-01', '00-05-06'), gapDay, 13]]),
+      codex([...candidate, [active.split('/').at(-1), gapDay, 2]]),
+      // A new rollout created the next day replays the old events, then grows.
+      codex([[active, gapDay, 27], [later, gapDay, 12], [later, freshDay, 28]]),
+      codex([[lost, gapDay, 5], ...candidate]),
+    ]) {
+      assert.throws(() => store.importSource(report, options), /decreased|ambiguous/i);
+      assert.deepEqual(store.saved('sessions', 'codex'), before.sessions);
+      assert.equal(store.dashboard({}).summary.totalTokens, 39);
+    }
+    for (const id of [rollout(oldDay, 1), lost.replace('-7000-', '-4000-'), 'unknown']) {
+      store.importSource(codex([[id, gapDay, 12], [active, gapDay, 27]]), { acceptDecreases: true });
+      assert.throws(() => store.importSource(codex(candidate), options), /decreased/);
+    }
+  } finally { store.close(); }
+});
+
 test('Claude preserves a missing multi-day session and accepts verified later growth without duplication', () => {
   const store = new Store(':memory:');
   try {

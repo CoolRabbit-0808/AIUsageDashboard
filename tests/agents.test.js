@@ -9,8 +9,10 @@ import { AGENTS, agentName, COLLECTOR, sortAgents } from '../backend/app/agents.
 import { execute, runJson, version, windowsLocations } from '../backend/app/ccusage_client.js';
 import { capture, collect } from '../backend/app/collector.js';
 import { Store } from '../backend/app/db.js';
+import { createApp, listenLocally } from '../backend/app/main.js';
 import { normalizeUnified } from '../backend/app/normalize.js';
 import { checkSources, detailAgents, sourceDetail } from '../backend/app/source-details.js';
+import { followCheck } from '../frontend/src/check-client.ts';
 import { agentHome, expectedDay, FIXTURE_DAYS, writers } from './agent-fixtures.js';
 
 // These run the installed native collector on synthetic logs. Nothing reads this machine's own usage.
@@ -186,6 +188,67 @@ test('one agent with unusable rows does not withhold the others', () => {
   const found = [];
   normalizeUnified(duplicate, found);
   assert.deepEqual(found, [{ agent: 'claude', message: 'Duplicate session' }]);
+});
+
+test('the self-check button retains a missing Codex rollout, separates growth and releases it on archive return', async t => {
+  await withHome([], async ({ home, store, collect, status, days, options }) => {
+    const root = join(home, '.codex');
+    const entry = (stamp, input, output, cached, reasoning, archived = false) => {
+      const hex = Date.parse(stamp).toString(16).padStart(12, '0');
+      const day = stamp.slice(0, 10);
+      const filename = 'rollout-' + stamp.slice(0, 19).replaceAll(':', '-') + '-' + hex.slice(0, 8) + '-' + hex.slice(8) + '-7000-a000-000000000000.jsonl';
+      const file = join(root, archived ? 'archived_sessions' : 'sessions/' + day.replaceAll('-', '/'), filename);
+      put(file, JSON.stringify({ timestamp: stamp, type: 'event_msg', payload: { type: 'token_count', info: {
+        model: 'gpt-5.6-sol', last_token_usage: { input_tokens: input, cached_input_tokens: cached, output_tokens: output,
+          reasoning_output_tokens: reasoning, total_tokens: input + output } } } }) + '\n');
+      return file;
+    };
+    const gap = '2026-11-15T10:01:00+11:00';
+    const file = entry(gap, 130, 20, 30, 5);
+    entry('2026-11-15T10:02:00+11:00', 120, 15, 40, 4);
+    assert.equal((await collect()).status, 'ok');
+    assert.deepEqual(days('codex'), [['2026-11-15', 285]]);
+    rmSync(file);
+    entry('2026-11-15T10:03:00+11:00', 230, 10, 60, 2);
+    entry('2026-11-16T10:01:00+11:00', 30, 10, 10, 1);
+    await collect_(store, { ...options, range: { since: '2026-11-16' } });
+    assert.equal(status('codex').status, 'error');
+    const server = createApp(store, { refresh: collect });
+    await listenLocally(server);
+    t.after(() => new Promise(resolve => server.close(resolve)));
+    const press = async id => {
+      const updates = [];
+      await followCheck(id, AbortSignal.timeout(30000), report => updates.push(report), false,
+        (url, init) => fetch('http://127.0.0.1:' + server.address().port + url, init),
+        () => new Promise(resolve => setTimeout(resolve, 25)));
+      const result = updates.at(-1);
+      assert.equal(result.status, 'complete');
+      assert.doesNotMatch(JSON.stringify(result), /rollout-|ai-usage-synthetic|gpt-5\.6-sol/);
+      return result;
+    };
+    const check = await press(crypto.randomUUID());
+    assert.deepEqual(check.sources.map(s => [s.status, s.recovered]), [['partial', true]]);
+    assert.deepEqual(check.sources[0].history, { outcome: 'retained', retainedTokens: 150, addedTokens: 280 });
+    assert.equal(check.retried, false);
+    assert.deepEqual(await press(check.id), check, 'Retrying a lost response returns the original repair report');
+    assert.match(status('codex').reason, /1 条.*2026-11-15/);
+    assert.doesNotMatch(status('codex').summary, /rollout-|2026-11-15|ai-usage-synthetic/);
+    const expected = [['2026-11-15', 525], ['2026-11-16', 40]];
+    assert.deepEqual(days('codex'), expected);
+    const day = store.saved('daily_models', 'codex').find(row => row.date === '2026-11-15');
+    assert.deepEqual([day.inputTokens, day.outputTokens, day.cacheReadTokens, day.reasoningOutputTokens], [350, 45, 130, 11]);
+    const repeated = await press(crypto.randomUUID());
+    assert.deepEqual(repeated.sources[0].history, { outcome: 'retained', retainedTokens: 150, addedTokens: 0 });
+    assert.equal(repeated.sources[0].recovered, false);
+    assert.deepEqual(days('codex'), expected);
+    entry(gap, 130, 20, 30, 5, true);
+    const restored = await press(crypto.randomUUID());
+    assert.equal(restored.sources[0].status, 'ok');
+    assert.deepEqual(restored.sources[0].history, { outcome: 'restored', addedTokens: 0 });
+    assert.deepEqual(days('codex'), expected);
+    assert.equal(store.saved('sessions', 'codex').length, 4);
+    assert.deepEqual(store.saved('daily_models', 'codex').find(row => row.date === day.date), day);
+  });
 });
 
 test('an agent that clears old logs keeps its saved history and continues to update', async () => {

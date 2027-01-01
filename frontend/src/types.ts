@@ -20,10 +20,16 @@ export interface SourceDetail {
   summary: string | null;
   summaryId: string | null;
 }
+export type CodexHistoryCheck =
+  | { outcome: 'protected' }
+  | { outcome: 'retained'; retainedTokens: number; addedTokens: number }
+  | { outcome: 'restored' | 'verified'; addedTokens: number };
 export type SelfCheckReport =
   | { status: 'idle' | 'running' | 'database-error' | 'failed' | 'offline' | 'superseded'; id?: string; phase?: string; accepted?: boolean }
   | { status: 'complete'; id: string; checkedAt: string; retried: boolean;
-      sources: (Pick<SourceDetail, 'agent' | 'status' | 'label' | 'lastSuccess' | 'reason' | 'reasonCode'> & { recovered: boolean })[] };
+      sources: (Pick<SourceDetail, 'agent' | 'status' | 'label' | 'lastSuccess' | 'reason' | 'reasonCode'> & {
+        recovered: boolean; history?: CodexHistoryCheck;
+      })[] };
 export interface Dashboard {
   priceDate: string;
   summary: Metrics;

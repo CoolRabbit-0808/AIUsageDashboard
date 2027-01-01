@@ -3,7 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { hasOwnHistoryRules } from './agents.js';
 import { ROOT } from './ccusage_client.js';
-import { keepVanished, recoverIncompleteHistory, unassigned } from './history-recovery.js';
+import { CODEX_ROLLOUT_ID, keepVanished, recoverIncompleteHistory, unassigned } from './history-recovery.js';
 import { priceDate, priceDays, priceModels, priceSession, reportSum } from './official-pricing.js';
 import { completedWeekRanges, dateIn, localTimezone, ORIGINAL_TIMEZONE, sameClock, sum, TOKEN_FIELDS, validDate } from './metrics.js';
 
@@ -65,7 +65,6 @@ function comparisonDelta(current, previous, usable) {
   };
 }
 
-const CODEX_ROLLOUT_ID = /^(\d{4}\/\d{2}\/\d{2}\/)?(rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-[\da-fA-F]{8}(?:-[\da-fA-F]{4}){3}-[\da-fA-F]{12})$/;
 const TOKEN_TOTAL_FIELDS = [...TOKEN_FIELDS, 'totalTokens'];
 
 function sessionsByUniqueFilename(sessions) {
@@ -86,22 +85,39 @@ function codexArchiveMatch(old, previousByFilename, currentByFilename) {
   return currentId && Boolean(previousId[1]) !== Boolean(currentId[1]) ? candidate : null;
 }
 
-function validateSessionHistory(agent, previous, current) {
-  const currentById = new Map(current.map(session => [session.id, session]));
-  const previousByFilename = agent === 'codex' ? sessionsByUniqueFilename(previous) : null;
-  const currentByFilename = agent === 'codex' ? sessionsByUniqueFilename(current) : null;
-  const retainedIds = new Map();
+// Align archive moves before looking for gaps. Otherwise a single missing rollout
+// would also make every archived rollout look like both a loss and a new session.
+function alignCodexArchives(previous, current) {
+  const ids = new Set(current.map(row => row.id));
+  const before = sessionsByUniqueFilename(previous), after = sessionsByUniqueFilename(current);
+  const retained = new Map();
   for (const old of previous) {
-    let session = currentById.get(old.id);
-    if (!session && previousByFilename) {
-      session = codexArchiveMatch(old, previousByFilename, currentByFilename);
-      if (session) retainedIds.set(session.id, old.id);
+    if (ids.has(old.id)) continue;
+    const moved = codexArchiveMatch(old, before, after);
+    if (moved) retained.set(moved.id, old.id);
+  }
+  const aligned = current.map(row => retained.has(row.id) ? { ...row, id: retained.get(row.id) } : row);
+  // Also check a complete report: a returning session might be present at both paths.
+  const identities = new Map();
+  for (const row of [...previous, ...aligned]) {
+    if (!CODEX_ROLLOUT_ID.test(row.id)) continue;
+    const uuid = row.id.slice(-36).toLowerCase();
+    if (identities.has(uuid) && identities.get(uuid) !== row.id) {
+      throw new Error('Source sessions decreased or disappeared; previous snapshot retained. Ambiguous rollout identity.');
     }
+    identities.set(uuid, row.id);
+  }
+  return aligned;
+}
+
+function validateSessionHistory(previous, current) {
+  const currentById = new Map(current.map(session => [session.id, session]));
+  for (const old of previous) {
+    const session = currentById.get(old.id);
     if (!session || TOKEN_TOTAL_FIELDS.some(key => session[key] < old[key])) {
       throw new Error('Source sessions decreased or disappeared; previous snapshot retained. Inspect source before accepting corrections.');
     }
   }
-  return retainedIds;
 }
 
 function validateDailyHistory(previous, current) {
@@ -116,7 +132,7 @@ function validateDailyHistory(previous, current) {
 // Whether a report in another calendar still holds everything saved for an agent.
 function holdsSaved(agent, daily, sessions, source) {
   if (!source) return false;
-  try { validateSessionHistory(agent, sessions, source.sessions); } catch { return false; }
+  try { validateSessionHistory(sessions, agent === 'codex' ? alignCodexArchives(sessions, source.sessions) : source.sessions); } catch { return false; }
   // A whole Hermes session is reported under its latest model. A change since the last import would lose the one before.
   const models = new Map(source.sessions.map(row => [row.id, row.models[0]]));
   if (agent === 'hermes' && sessions.some(row => row.models[0] !== models.get(row.id))) return false;
@@ -187,7 +203,6 @@ export class Store {
     try {
       // Another process can have changed the calendar since this report was made.
       if (timezone && timezone !== this.timezone) throw new Error('Calendar changed during collection');
-      let retainedIds;
       let historyGaps;
       let snapshot = source;
       if (!acceptDecreases) {
@@ -195,14 +210,18 @@ export class Store {
         const daily = read('daily_agents'), protectedSessions = read('sessions');
         const review = source.agent === 'claude' ? this.getMeta('claudeSessionReview') : null;
         const sessions = review ?? protectedSessions;
+        const codexGap = source.agent === 'codex' && this.sources().find(row => row.agent === 'codex')?.historyGaps;
+        if (source.agent === 'codex') {
+          snapshot = { ...source, sessions: alignCodexArchives(sessions, source.sessions) };
+        }
         if (recoverHistory && !hasOwnHistoryRules(source.agent)) {
           const captured = this.sources().find(row => row.agent === source.agent)?.captureStartedAt;
           snapshot = keepVanished({ daily, models: read('daily_models'), sessions }, source, captured ? dateIn(this.timezone, new Date(captured)) : '', this.timezone);
         } else try {
           validateDailyHistory(daily, source.daily);
-          retainedIds = validateSessionHistory(source.agent, sessions, source.sessions);
-          if (review) validateSessionHistory(source.agent, protectedSessions, source.sessions);
-          if (['claude', 'hermes'].includes(source.agent)) {
+          validateSessionHistory(sessions, snapshot.sessions);
+          if (review) validateSessionHistory(protectedSessions, source.sessions);
+          if (codexGap || ['claude', 'hermes'].includes(source.agent)) {
             const byModel = new Map(source.models.map(row => [JSON.stringify([row.date, row.model]), row]));
             for (const old of read('daily_models')) {
               const model = byModel.get(JSON.stringify([old.date, old.model]));
@@ -219,8 +238,8 @@ export class Store {
             }
           }
         } catch (error) {
-          if (!recoverHistory || (source.agent !== 'claude' && source.agent !== 'hermes')) throw error;
-          const recovered = recoverIncompleteHistory({ daily, sessions, protectedSessions, underReview: !!review, models: read('daily_models') }, source, this.timezone);
+          if (!recoverHistory) throw error;
+          const recovered = recoverIncompleteHistory({ daily, sessions, protectedSessions, underReview: !!review, models: read('daily_models') }, snapshot, this.timezone);
           if (!recovered) throw error;
           snapshot = recovered;
           historyGaps = recovered.historyGaps;
@@ -240,8 +259,7 @@ export class Store {
       for (const row of snapshot.daily) daily.run(row.date, source.agent, JSON.stringify(row));
       for (const row of snapshot.models) models.run(row.date, source.agent, row.model, JSON.stringify(row));
       if (!historyGaps?.sessionHold) for (const row of snapshot.sessions) {
-        const id = retainedIds?.get(row.id) ?? row.id;
-        sessions.run(source.agent, id, JSON.stringify({ ...row, id }));
+        sessions.run(source.agent, row.id, JSON.stringify(row));
       }
       // Damage other than an unfinished last write can hide usage that was never saved.
       const incomplete = historyGaps || source.damaged?.unfinished === false;

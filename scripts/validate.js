@@ -43,6 +43,8 @@ if (previous) {
       const read = table => previous.prepare(`SELECT payload FROM ${table} WHERE agent=?`).all(agent).map(r => JSON.parse(r.payload));
       const old = { agent, daily: read('daily_agents'), models: read('daily_models'), sessions: read('sessions') };
       upgrade.importSource(old);
+      const state = previous.prepare('SELECT payload FROM source_state WHERE agent=?').get(agent);
+      if (state) upgrade.db.prepare('INSERT OR REPLACE INTO source_state VALUES (?, ?)').run(agent, state.payload);
       const review = previous.prepare("SELECT payload FROM metadata WHERE key='claudeSessionReview'").get();
       if (agent === 'claude' && review) upgrade.setMeta('claudeSessionReview', JSON.parse(review.payload));
       const current = live.sources.find(s => s.agent === agent);
@@ -73,6 +75,20 @@ if (previous) {
         if (ownRules) assertEqual(sum(verified.sessions), verified.summary, 'Visible lifetime sessions');
         else assert.ok(sum(verified.sessions).totalTokens <= verified.summary.totalTokens, 'Visible lifetime sessions');
         assertModels(verified.models, verified.summary, 'Visible models');
+        if (agent === 'codex' && gaps) {
+          // Independently verify the union, including the days skipped below.
+          const name = row => row.id.split('/').at(-1);
+          const reported = new Map(current.sessions.map(row => [name(row), row]));
+          const missing = old.sessions.filter(row => !reported.has(name(row)));
+          assert.equal(missing.length, gaps.sessions);
+          assert.equal(verified.sessions.length, current.sessions.length + missing.length);
+          assertEqual(verified.summary, sum([...current.daily, ...missing]), 'Codex retained total');
+          const saved = new Map(stored('sessions').map(row => [name(row), row]));
+          assert.equal(saved.size, verified.sessions.length);
+          for (const row of [...current.sessions, ...missing]) assertEqual(saved.get(name(row)), row, 'Codex session union');
+          const byDate = Map.groupBy(stored('daily_models'), row => row.date);
+          for (const day of verified.daily) assertEqual(sum(byDate.get(day.date)), day, 'Codex daily models');
+        }
         for (const day of current.daily) {
           const adopted = verified.daily.find(row => row.date === day.date);
           if (gaps?.days.includes(day.date)) continue;
